@@ -1,0 +1,127 @@
+name: Build APK v6
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project from build3 and build5
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('s1.sh', 'w').write(block('.github/workflows/build3.yml', 'Create project files'))
+          open('s2.sh', 'w').write(block('.github/workflows/build5.yml', 'Replace files'))
+          open('s3.sh', 'w').write(block('.github/workflows/build5.yml', 'Patch code'))
+          PY
+          bash s1.sh
+          bash s2.sh
+          bash s3.sh
+      - name: New TagResolver
+        run: |
+          cat > app/src/main/java/com/example/crdeck/TagResolver.kt <<'EOF_B'
+          package com.example.crdeck
+
+          import android.content.Context
+          import com.google.gson.Gson
+          import java.io.File
+
+          /** Ник (+ клан с экрана) -> тег игрока. */
+          class TagResolver(ctx: Context, private val api: CrApi) {
+              private val file = File(ctx.filesDir, "ranking.json")
+              private val gson = Gson()
+              private var cache: List<RankedPlayer>? = null
+              private val memo = HashMap<String, Pair<String, String>?>()
+
+              private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+
+              private fun sim(a: String, b: String): Double {
+                  val x = norm(a)
+                  val y = norm(b)
+                  if (x.isEmpty() || y.isEmpty()) return 0.0
+                  val d = Array(x.length + 1) { IntArray(y.length + 1) }
+                  for (i in 0..x.length) d[i][0] = i
+                  for (j in 0..y.length) d[0][j] = j
+                  for (i in 1..x.length) for (j in 1..y.length) {
+                      val cost = if (x[i - 1] == y[j - 1]) 0 else 1
+                      d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                  }
+                  return 1.0 - d[x.length][y.length].toDouble() / maxOf(x.length, y.length)
+              }
+
+              private suspend fun load(): List<RankedPlayer> {
+                  cache?.let { return it }
+                  val fresh = file.exists() && System.currentTimeMillis() - file.lastModified() < 24 * 3600_000L
+                  val list = if (fresh) gson.fromJson(file.readText(), RankingResponse::class.java).items
+                  else api.ranking().also { file.writeText(gson.toJson(it)) }.items
+                  cache = list
+                  return list
+              }
+
+              suspend fun find(rawNick: String?, clan: String?): Pair<String, String>? {
+                  if (rawNick == null) return null
+                  val nick = rawNick.replace(Regex("^\\S\\s+"), "")
+                  val key = norm(nick) + "|" + norm(clan ?: "")
+                  if (memo.containsKey(key)) return memo[key]
+                  var res: Pair<String, String>? = null
+                  if (clan != null && norm(clan).length >= 3) res = byClan(nick, clan)
+                  if (res == null) {
+                      val n = norm(nick)
+                      if (n.length >= 3) {
+                          val list = try { load() } catch (e: Exception) { emptyList() }
+                          res = list.firstOrNull { norm(it.name) == n }?.let { it.tag to it.name }
+                      }
+                  }
+                  memo[key] = res
+                  return res
+              }
+
+              private suspend fun byClan(nick: String, clan: String): Pair<String, String>? {
+                  val chunks = clan.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }
+                  var clans: List<ClanItem> = emptyList()
+                  for (q in (listOf(clan.trim()) + chunks).distinct()) {
+                      clans = api.searchClans(q, 50).items
+                      if (clans.isNotEmpty()) break
+                  }
+                  val want = norm(clan)
+                  val exact = clans.filter { norm(it.name) == want }
+                  val pick = if (exact.isNotEmpty()) exact.take(40) else clans.take(5)
+                  var best: Pair<String, String>? = null
+                  var bestScore = 0.0
+                  for (c in pick) {
+                      val members = try { api.members(c.tag.replace("#", "%23")).items } catch (e: Exception) { continue }
+                      for (m in members) {
+                          val s = sim(nick, m.name)
+                          if (s > bestScore) {
+                              bestScore = s
+                              best = m.tag to m.name
+                          }
+                      }
+                      if (bestScore >= 0.85) break
+                  }
+                  return if (bestScore >= 0.55) best else null
+              }
+          }
+          EOF_B
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
