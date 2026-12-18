@@ -1,0 +1,60 @@
+name: Build APK v4
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files from build3.yml
+        run: |
+          python3 - <<'PY'
+          L = open('.github/workflows/build3.yml').read().split('\n')
+          i = next(k for k, l in enumerate(L) if 'name: Create project files' in l) + 2
+          out = []
+          while not L[i].startswith('      - name: Build'):
+              out.append(L[i][10:])
+              i += 1
+          open('gen.sh', 'w').write('\n'.join(out) + '\n')
+          PY
+          bash gen.sh
+      - name: Patch code
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/example/crdeck/CaptureService.kt'
+          s = open(p).read()
+          s = s.replace('overlay.show("Ошибка: ${e.message}")', 'overlay.show(describe(e))')
+          s = s.replace('    override fun onDestroy()', '''    private fun describe(e: Exception): String {
+              if (e is retrofit2.HttpException) {
+                  val body = try { e.response()?.errorBody()?.string()?.take(300) } catch (x: Exception) { null }
+                  return "HTTP " + e.code() + " " + e.response()?.raw()?.request?.url + " " + body
+              }
+              return e.toString()
+          }
+
+          override fun onDestroy()''')
+          s = s.replace('val key = intent.getStringExtra("key") ?: return START_NOT_STICKY',
+                        'val key = (intent.getStringExtra("key") ?: return START_NOT_STICKY).filter { !it.isWhitespace() }')
+          open(p, 'w').write(s)
+          p = 'app/src/main/java/com/example/crdeck/Api.kt'
+          s = open(p).read()
+          s = s.replace('.header("Authorization", "Bearer $key")', '.header("Authorization", "Bearer $key").header("User-Agent", "Mozilla/5.0 (Linux; Android 13) CRDeck/1.0")')
+          open(p, 'w').write(s)
+          PY
+          grep -c "describe(e)" app/src/main/java/com/example/crdeck/CaptureService.kt
+          grep -c "User-Agent" app/src/main/java/com/example/crdeck/Api.kt
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
