@@ -1,0 +1,64 @@
+name: Build APK v8
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project from build7
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('t1.sh', 'w').write(block('.github/workflows/build7.yml', 'Generate project from build3, build5 and build6'))
+          open('t2.sh', 'w').write(block('.github/workflows/build7.yml', 'Card names and patches'))
+          PY
+          bash t1.sh
+          bash t2.sh
+      - name: Compact list
+        run: |
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new))
+          patch('CaptureService.kt',
+                r'''val txt = "${found.second}\n" + decks.format(deck)''',
+                r'''val txt = decks.format(deck)''')
+          patch('DeckRepository.kt',
+                'val fallback = if (deck.any { it.elixirCost == null }) costs() else emptyMap()',
+                'val fallback: Map<String, Int> = emptyMap()')
+          patch('DeckRepository.kt',
+                r'''lines.add(RuNames.ru(c.name) + "  " + (cost?.toString() ?: "?") + "\uD83D\uDCA7  ур." + (lvl?.toString() ?: "?"))''',
+                r'''lines.add(RuNames.ru(c.name) + "  ур." + (lvl?.toString() ?: "?")''' + ')')
+          patch('DeckRepository.kt',
+                r'''return lines.joinToString("\n") + avg''',
+                r'''return lines.joinToString("\n")''')
+          patch('OverlayView.kt', 'textSize = 11f', 'textSize = 10f; setLineSpacing(0f, 0.9f)')
+          patch('OverlayView.kt', 'setPadding(16, 8, 16, 8)', 'setPadding(10, 4, 10, 4)')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
