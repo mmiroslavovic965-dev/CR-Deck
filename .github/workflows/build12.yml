@@ -1,0 +1,111 @@
+name: Build APK v12
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project from build11
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('x1.sh', 'w').write(block('.github/workflows/build11.yml', 'Generate project from build10'))
+          open('x2.sh', 'w').write(block('.github/workflows/build11.yml', 'Asian scripts OCR'))
+          PY
+          bash x1.sh
+          bash x2.sh
+      - name: OCR without upscaling
+        run: |
+          cat > app/src/main/java/com/example/crdeck/NickOcr.kt <<'EOF_K'
+          package com.example.crdeck
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.TextRecognizer
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+          import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlinx.coroutines.tasks.await
+
+          object NickOcr {
+              private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val japanese by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+              private val chinese by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+              private val korean by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
+
+              private suspend fun lines(rec: TextRecognizer, img: Bitmap): List<String> {
+                  val text = rec.process(InputImage.fromBitmap(img, 0)).await()
+                  return text.textBlocks.flatMap { it.lines }
+                      .sortedBy { it.boundingBox?.top ?: 0 }
+                      .map { it.text.trim() }.filter { it.isNotEmpty() }
+              }
+
+              private fun has(l: List<String>, from: Int, to: Int): Boolean =
+                  l.any { s -> s.any { ch -> ch.code in from..to } }
+
+              private fun hasKana(l: List<String>) = has(l, 0x3040, 0x30FF)
+              private fun hasHangul(l: List<String>) = has(l, 0xAC00, 0xD7AF) || has(l, 0x1100, 0x11FF)
+              private fun hasHan(l: List<String>) = has(l, 0x4E00, 0x9FFF)
+
+              private suspend fun readAll(img: Bitmap): List<String> {
+                  val lat = lines(latin, img)
+                  if (lat.size >= 2 && lat.all { it.length >= 2 }) return lat
+                  val ja = lines(japanese, img)
+                  if (hasKana(ja)) return ja
+                  val ko = lines(korean, img)
+                  if (hasHangul(ko)) return ko
+                  val zh = lines(chinese, img)
+                  if (hasHan(zh)) return zh
+                  return listOf(lat, ja, ko, zh).maxByOrNull { it.size } ?: emptyList()
+              }
+
+              /** Строки из левого верхнего угла сверху вниз: [ник, клан]. */
+              suspend fun candidates(frame: Bitmap): List<String> {
+                  val y = (frame.height * 0.015f).toInt()
+                  val w = (frame.width * 0.55f).toInt()
+                  val h = (frame.height * 0.067f).toInt()
+                  val raw = Bitmap.createBitmap(frame, 0, y, w, h).copy(Bitmap.Config.ARGB_8888, true)!!
+                  val cv = Canvas(raw)
+                  val black = Paint()
+                  black.color = Color.BLACK
+                  cv.drawRect(0f, 0f, frame.width * 0.088f, h.toFloat(), black)
+
+                  var best: List<String> = emptyList()
+                  for (sc in listOf(1.0f, 0.6f)) {
+                      val img = if (sc == 1.0f) raw else Bitmap.createScaledBitmap(raw, (w * sc).toInt(), (h * sc).toInt(), true)
+                      val r = readAll(img)
+                      if (r.size >= 2 && r.all { it.length >= 2 }) return r
+                      if (r.size > best.size) best = r
+                  }
+                  return best
+              }
+          }
+          EOF_K
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
