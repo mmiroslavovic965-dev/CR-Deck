@@ -1,0 +1,270 @@
+name: Build APK v7
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project from build3, build5 and build6
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('s1.sh', 'w').write(block('.github/workflows/build3.yml', 'Create project files'))
+          open('s2.sh', 'w').write(block('.github/workflows/build5.yml', 'Replace files'))
+          open('s3.sh', 'w').write(block('.github/workflows/build5.yml', 'Patch code'))
+          open('s4.sh', 'w').write(block('.github/workflows/build6.yml', 'New TagResolver'))
+          PY
+          bash s1.sh
+          bash s2.sh
+          bash s3.sh
+          bash s4.sh
+      - name: Card names and patches
+        run: |
+          cat > names.txt <<'EOF_N'
+          dagger-duchess=Графиня с кинжалами
+          cannoneer=Канонир
+          royal-chef=Королевский повар
+          tower-princess=Принцесса из башни
+          heal-spirit=Дух исцеления
+          mirror=Зеркало
+          ice-spirit=Ледяной дух
+          fire-spirit=Огненный дух
+          skeletons=Скелеты
+          electro-spirit=Электрический дух
+          barbarian-barrel=Бочка варваров
+          the-log=Бревно
+          giant-snowball=Гигантский снежок
+          wall-breakers=Гоблин-подрывник
+          goblins=Гоблины
+          spear-goblins=Гоблины-копейщики
+          ice-golem=Ледяной голем
+          bats=Летучие мыши
+          bomber=Подрывник
+          zap=Разряд
+          rage=Ярость
+          skeleton-army=Армия скелетов
+          goblin-gang=Банда гоблинов
+          bandit=Бандитка
+          skeleton-barrel=Бочка со скелетами
+          dart-goblin=Гоблин с дротиками
+          goblin-barrel=Гоблинская бочка
+          earthquake=Землетрясение
+          clone=Клон
+          royal-delivery=Королевская почта
+          royal-ghost=Королевский призрак
+          ice-wizard=Ледяной колдун
+          archers=Лучницы
+          mega-minion=Мегаминьон
+          minions=Миньоны
+          tombstone=Надгробие
+          firecracker=Фейерверочница
+          princess=Принцесса
+          cannon=Пушка
+          fisherman=Рыбак
+          knight=Рыцарь
+          guards=Стражи
+          arrows=Стрелы
+          super-archers=Суперлучницы
+          tornado=Торнадо
+          miner=Шахтёр
+          elixir-golem=Эликсирный голем
+          bomb-tower=Башня-бомбёжка
+          battle-ram=Боевой таран
+          valkyrie=Валькирия
+          goblin-drill=Гоблинский бур
+          electro-wizard=Громовержец
+          baby-dragon=Дракончик
+          lumberjack=Дровосек
+          freeze=Заморозка
+          golden-knight=Золотой рыцарь
+          goblin-cage=Клетка с гоблином
+          skeleton-king=Король скелетов
+          skeleton-dragons=Костяные драконы
+          super-ice-golem=Ледяной суперголем
+          flying-machine=Летучка
+          magic-archer=Магический лучник
+          zappies=Мини-генераторы
+          mini-pekka=Мини-П.Е.К.К.А.
+          mortar=Мортира
+          musketeer=Мушкетёр
+          hog-rider=Наездник на кабане
+          night-witch=Ночная ведьма
+          mother-witch=Ведьма-мать
+          fireball=Огненный шар
+          hunter=Охотник
+          furnace=Печь
+          inferno-dragon=Пламенный дракон
+          terry=Терри
+          tesla=Тесла
+          dark-prince=Тёмный принц
+          phoenix=Феникс
+          battle-healer=Целительница-воин
+          mighty-miner=Шустрый шахтёр
+          poison=Яд
+          inferno-tower=Адская башня
+          ronin=Ронин
+          barbarians=Варвары
+          witch=Ведьма
+          giant=Гигант
+          graveyard=Кладбище
+          wizard=Колдун
+          archer-queen=Королева лучниц
+          royal-hogs=Королевские кабаны
+          monk=Монах
+          ram-rider=Наездник на баране
+          minion-horde=Орда миньонов
+          executioner=Палач
+          cannon-cart=Повозка с пушкой
+          party-rocket=Праздничная ракета
+          party-hut=Праздничная хижина
+          prince=Принц
+          rascals=Разбойники
+          santa-hog-rider=Санта на кабане
+          bowler=Стенобои
+          super-magic-archer=Супермагический лучник
+          super-mini-pekka=Супермини-П.Е.К.К.А.
+          goblin-hut=Хижина гоблинов
+          balloon=Шар
+          electro-dragon=Электродракон
+          raging-prince=Яростный принц
+          x-bow=Арбалет
+          giant-skeleton=Гигантский скелет
+          goblin-giant=Гоблин-гигант
+          royal-giant=Королевский гигант
+          lightning=Молния
+          rocket=Ракета
+          elixir-collector=Сборщик эликсира
+          sparky=Спарки
+          super-witch=Суперведьма
+          barbarian-hut=Хижина варваров
+          elite-barbarians=Элитные варвары
+          royal-recruits=Королевские рекруты
+          lava-hound=Лавовый голем
+          mega-knight=Мегарыцарь
+          pekka=П.Е.К.К.А.
+          electro-giant=Электрогигант
+          golem=Голем
+          super-lava-hound=Суперголем
+          three-musketeers=Три мушкетёра
+          EOF_N
+          cat > app/src/main/java/com/example/crdeck/DeckRepository.kt <<'EOF_D'
+          package com.example.crdeck
+
+          class DeckRepository(private val api: CrApi) {
+              private var costMap: Map<String, Int>? = null
+
+              suspend fun lastDeck(tag: String): List<CardDto> {
+                  val battles = api.battlelog(tag.replace("#", "%23"))
+                  val mine = battles.firstOrNull { it.team?.firstOrNull()?.tag == tag } ?: return emptyList()
+                  return mine.team!!.first().cards.orEmpty()
+              }
+
+              private suspend fun costs(): Map<String, Int> {
+                  costMap?.let { return it }
+                  val m = try {
+                      api.cards().items.mapNotNull { c -> c.elixirCost?.let { c.name to it } }.toMap()
+                  } catch (e: Exception) {
+                      emptyMap()
+                  }
+                  costMap = m
+                  return m
+              }
+
+              suspend fun format(deck: List<CardDto>): String {
+                  val fallback = if (deck.any { it.elixirCost == null }) costs() else emptyMap()
+                  val lines = ArrayList<String>()
+                  val known = ArrayList<Int>()
+                  for (c in deck) {
+                      val cost = c.elixirCost ?: fallback[c.name]
+                      if (cost != null) known.add(cost)
+                      val lvl = c.level?.let { it + 16 - (c.maxLevel ?: 16) }
+                      lines.add(RuNames.ru(c.name) + "  " + (cost?.toString() ?: "?") + "\uD83D\uDCA7  ур." + (lvl?.toString() ?: "?"))
+                  }
+                  val avg = if (known.isNotEmpty()) "\nСредняя: " + String.format("%.1f", known.average()) + "\uD83D\uDCA7" else ""
+                  return lines.joinToString("\n") + avg
+              }
+          }
+          EOF_D
+          python3 - <<'PY'
+          import re
+          # --- Russian names ---
+          pairs = [l.strip().split('=', 1) for l in open('names.txt', encoding='utf-8') if '=' in l]
+          body = ',\n        '.join('"%s" to "%s"' % (a, b) for a, b in pairs)
+          kt = '''package com.example.crdeck
+
+          object RuNames {
+              private val m = mapOf(
+                  ''' + body + '''
+              )
+
+              fun ru(name: String): String {
+                  val slug = name.lowercase().replace(".", "").replace("'", "").replace(" ", "-")
+                  return m[slug] ?: name
+              }
+          }
+          '''
+          D = 'app/src/main/java/com/example/crdeck/'
+          open(D + 'RuNames.kt', 'w', encoding='utf-8').write(kt)
+
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          # --- Api: card cost fields and /cards ---
+          patch('Api.kt', 'data class CardDto(val name: String, val level: Int? = null)',
+                'data class CardDto(val name: String, val level: Int? = null, val maxLevel: Int? = null, val elixirCost: Int? = null)')
+          patch('Api.kt', 'data class ClanItem(',
+                'data class CardInfo(val name: String, val elixirCost: Int? = null)\ndata class CardsResponse(val items: List<CardInfo> = emptyList())\ndata class ClanItem(')
+          patch('Api.kt', '    @GET("clans")\n',
+                '    @GET("cards")\n    suspend fun cards(): CardsResponse\n\n    @GET("clans")\n')
+          # --- deck text ---
+          patch('CaptureService.kt',
+                r'''val txt = "${found.second}\n" + deck.joinToString("\n") { "${it.name} (${it.level ?: "?"})" }''',
+                r'''val txt = "${found.second}\n" + decks.format(deck)''')
+          # --- overlay ---
+          patch('OverlayView.kt', 'setBackgroundColor(0xB3000000.toInt())',
+                'setBackgroundColor(0x4D000000); setShadowLayer(6f, 0f, 0f, Color.BLACK)')
+          patch('OverlayView.kt', 'textSize = 12f', 'textSize = 11f')
+          # --- OCR: skip clan badge, upscale ---
+          patch('NickOcr.kt', 'val x = (frame.width * 0.05f).toInt()', 'val x = (frame.width * 0.088f).toInt()')
+          patch('NickOcr.kt', 'val crop = Bitmap.createBitmap(frame, x, y, w, h)',
+                'val raw = Bitmap.createBitmap(frame, x, y, w, h)\n        val crop = Bitmap.createScaledBitmap(raw, w * 2, h * 2, true)')
+          # --- matching ---
+          patch('TagResolver.kt', 'private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }',
+                'private fun norm(s: String): String = s.lowercase().map { ch ->\n'
+                '        when (ch) {\n'
+                '            \'0\' -> \'o\'\n'
+                '            \'1\', \'l\' -> \'i\'\n'
+                '            \'5\' -> \'s\'\n'
+                '            else -> ch\n'
+                '        }\n'
+                '    }.filter { it.isLetterOrDigit() }.joinToString("")')
+          patch('TagResolver.kt', 'return if (bestScore >= 0.55) best else null',
+                'return if (bestScore >= (if (exact.size == 1) 0.35 else 0.55)) best else null')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
