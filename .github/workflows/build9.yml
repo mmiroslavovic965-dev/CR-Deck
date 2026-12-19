@@ -1,0 +1,59 @@
+name: Build APK v9
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project from build8
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('u1.sh', 'w').write(block('.github/workflows/build8.yml', 'Generate project from build7'))
+          open('u2.sh', 'w').write(block('.github/workflows/build8.yml', 'Compact list'))
+          PY
+          bash u1.sh
+          bash u2.sh
+      - name: Fix nick reading
+        run: |
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new))
+          patch('NickOcr.kt', 'val x = (frame.width * 0.088f).toInt()', 'val x = 0')
+          patch('NickOcr.kt', 'val w = (frame.width * 0.50f).toInt()', 'val w = (frame.width * 0.55f).toInt()')
+          patch('NickOcr.kt', 'val h = (frame.height * 0.075f).toInt()', 'val h = (frame.height * 0.067f).toInt()')
+          patch('NickOcr.kt', 'val raw = Bitmap.createBitmap(frame, x, y, w, h)',
+                'val raw = Bitmap.createBitmap(frame, x, y, w, h).copy(Bitmap.Config.ARGB_8888, true)!!\n'
+                '        val cv = android.graphics.Canvas(raw)\n'
+                '        val black = android.graphics.Paint()\n'
+                '        black.color = android.graphics.Color.BLACK\n'
+                '        cv.drawRect(0f, 0f, frame.width * 0.088f, h.toFloat(), black)')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
