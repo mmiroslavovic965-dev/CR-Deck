@@ -1,0 +1,412 @@
+name: Build APK v15
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate base project from build13
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('z1.sh', 'w').write(block('.github/workflows/build13.yml', 'Generate project from build12'))
+          PY
+          bash z1.sh
+      - name: Band-based OCR and tolerant matching
+        run: |
+          cat > app/src/main/java/com/example/crdeck/NickOcr.kt <<'EOF_K'
+          package com.example.crdeck
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.TextRecognizer
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+          import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlinx.coroutines.tasks.await
+
+          object NickOcr {
+              private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val japanese by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+              private val chinese by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+              private val korean by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
+
+              private suspend fun readLines(rec: TextRecognizer, img: Bitmap): List<String> {
+                  val text = rec.process(InputImage.fromBitmap(img, 0)).await()
+                  return text.textBlocks.flatMap { it.lines }.map { it.text.trim() }.filter { it.isNotEmpty() }
+              }
+
+              /** Белая рамка вокруг полосы: текст не должен касаться краёв картинки. */
+              private fun pad(src: Bitmap, m: Int): Bitmap {
+                  val out = Bitmap.createBitmap(src.width + 2 * m, src.height + 2 * m, Bitmap.Config.ARGB_8888)
+                  val cv = Canvas(out)
+                  cv.drawColor(Color.WHITE)
+                  cv.drawBitmap(src, m.toFloat(), m.toFloat(), null)
+                  return out
+              }
+
+              private fun scaled(src: Bitmap, s: Float): Bitmap =
+                  if (s == 1.0f) src
+                  else Bitmap.createScaledBitmap(src, maxOf(8, (src.width * s).toInt()), maxOf(8, (src.height * s).toInt()), true)
+
+              /** Тёмные контуры чернее, светлое белее. */
+              private fun contrast(src: Bitmap): Bitmap {
+                  val w = src.width
+                  val h = src.height
+                  val px = IntArray(w * h)
+                  src.getPixels(px, 0, w, 0, 0, w, h)
+                  for (i in px.indices) {
+                      val c = px[i]
+                      val lum = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
+                      val v = if (lum < 90f) 0 else if (lum > 170f) 255 else ((lum - 90f) * 255f / 80f).toInt()
+                      px[i] = Color.rgb(v, v, v)
+                  }
+                  val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  out.setPixels(px, 0, w, 0, 0, w, h)
+                  return out
+              }
+
+              /** Читает полосу в разных масштабах и вариантах; чаще встреченные варианты идут первыми. */
+              private suspend fun collect(band: Bitmap, scales: List<Float>): List<String> {
+                  val counts = LinkedHashMap<String, Int>()
+                  val padded = pad(band, 14)
+                  for (v in listOf(padded, contrast(padded))) {
+                      for (s in scales) {
+                          for (t in readLines(latin, scaled(v, s))) {
+                              if (t.count { it.isLetterOrDigit() } >= 2) counts[t] = (counts[t] ?: 0) + 1
+                          }
+                      }
+                  }
+                  if (counts.isEmpty()) {
+                      for (rec in listOf(japanese, korean, chinese)) {
+                          for (t in readLines(rec, padded)) {
+                              if (t.count { it.isLetterOrDigit() } >= 2) counts[t] = (counts[t] ?: 0) + 1
+                          }
+                      }
+                  }
+                  return counts.entries.sortedByDescending { it.value }.map { it.key }.take(6)
+              }
+
+              /** Возвращает [варианты ника через " / ", варианты клана через " / "]. */
+              suspend fun candidates(frame: Bitmap): List<String> {
+                  val fw = frame.width
+                  val fh = frame.height
+                  val x = (fw * 0.09f).toInt()
+                  val bw = (fw * 0.47f).toInt()
+                  val nickY = (fh * 0.032f).toInt()
+                  val nickH = (fh * 0.032f).toInt()
+                  val clanY = (fh * 0.063f).toInt()
+                  val clanH = (fh * 0.019f).toInt()
+                  val nickBand = Bitmap.createBitmap(frame, x, nickY, bw, nickH)
+                  val clanBand = Bitmap.createBitmap(frame, x, clanY, bw, clanH)
+                  val nick = collect(nickBand, listOf(0.6f, 0.8f, 1.0f, 1.3f))
+                  val clan = collect(clanBand, listOf(1.0f, 1.5f))
+                  return listOf(nick.joinToString(" / "), clan.joinToString(" / "))
+              }
+          }
+          EOF_K
+          cat > app/src/main/java/com/example/crdeck/TagResolver.kt <<'EOF_T'
+          package com.example.crdeck
+
+          import android.content.Context
+          import com.google.gson.Gson
+          import java.io.File
+          import java.text.Normalizer
+
+          /** Ник и клан с экрана -> тег игрока. Терпимо к ошибкам распознавания. */
+          class TagResolver(ctx: Context, private val api: CrApi) {
+              private val file = File(ctx.filesDir, "ranking.json")
+              private val gson = Gson()
+              private var cache: List<RankedPlayer>? = null
+              private val memo = HashMap<String, Pair<String, String>?>()
+              private val clanCache = HashMap<String, List<ClanItem>>()
+              private val membersCache = HashMap<String, List<Member>>()
+              private val groups = listOf("iltj", "odqc", "sz", "nmrh", "uvw", "g9q", "b68")
+
+              /** Кириллица -> похожие латинские буквы (OCR читает Медовик как MegoBK). */
+              private val vis: Map<Char, Char> =
+                  "абвгдеёжзийклмнопрстуфхцчшщъыьэюя".zip("abbrgeexzuuknmhonpctyfxuywwbbbeor").toMap()
+
+              /** Латинские буквы -> возможные кириллические (для поиска кланов с русскими названиями). */
+              private val toCyr: Map<Char, String> = mapOf(
+                  'a' to "а", 'b' to "вьб", 'c' to "с", 'd' to "д", 'e' to "еэ", 'g' to "дг",
+                  'h' to "н", 'i' to "иі", 'k' to "к", 'm' to "м", 'n' to "пни", 'o' to "о",
+                  'p' to "р", 'r' to "гя", 's' to "с", 't' to "т", 'u' to "иуц", 'v' to "в",
+                  'w' to "шщ", 'x' to "х", 'y' to "уч", 'z' to "з"
+              )
+
+              /** Только буквы и цифры, без регистра, акцентов, знаков и эмодзи. */
+              private fun norm(s: String): String {
+                  val t = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
+                  val sb = StringBuilder()
+                  for (c in t) {
+                      val ch = vis[c] ?: when (c) {
+                          'ø' -> 'o'
+                          'đ' -> 'd'
+                          'ł' -> 'l'
+                          'ß' -> 's'
+                          '0' -> 'o'
+                          '1' -> 'i'
+                          '5' -> 's'
+                          '2' -> 'z'
+                          else -> c
+                      }
+                      if (ch.isLetterOrDigit()) sb.append(ch)
+                  }
+                  return sb.toString()
+              }
+
+              private fun sub(a: Char, b: Char): Double {
+                  if (a == b) return 0.0
+                  for (g in groups) {
+                      if (g.indexOf(a) >= 0 && g.indexOf(b) >= 0) return 0.35
+                  }
+                  return 1.0
+              }
+
+              /** Похожесть 0..1: путаемые буквы (d/o, i/t, s/5, n/m...) штрафуются слабо. */
+              private fun sim(a: String, b: String): Double {
+                  val x = norm(a)
+                  val y = norm(b)
+                  if (x.isEmpty() || y.isEmpty()) return 0.0
+                  val d = Array(x.length + 1) { DoubleArray(y.length + 1) }
+                  for (i in 0..x.length) d[i][0] = i.toDouble()
+                  for (j in 0..y.length) d[0][j] = j.toDouble()
+                  for (i in 1..x.length) {
+                      for (j in 1..y.length) {
+                          d[i][j] = minOf(d[i - 1][j] + 1.0, d[i][j - 1] + 1.0, d[i - 1][j - 1] + sub(x[i - 1], y[j - 1]))
+                      }
+                  }
+                  return 1.0 - d[x.length][y.length] / maxOf(x.length, y.length)
+              }
+
+              private suspend fun load(): List<RankedPlayer> {
+                  cache?.let { return it }
+                  val fresh = file.exists() && System.currentTimeMillis() - file.lastModified() < 24 * 3600_000L
+                  val list = if (fresh) gson.fromJson(file.readText(), RankingResponse::class.java).items
+                  else api.ranking().also { file.writeText(gson.toJson(it)) }.items
+                  cache = list
+                  return list
+              }
+
+              suspend fun find(rawNick: String?, rawClan: String?): Pair<String, String>? {
+                  val nicks = (rawNick ?: "").split(" / ")
+                      .map { it.trim() }
+                      .filter { norm(it).isNotEmpty() }
+                      .distinctBy { norm(it) }
+                      .take(8)
+                  if (nicks.isEmpty()) return null
+                  val clans = (rawClan ?: "").split(" / ")
+                      .map { it.trim() }
+                      .filter { norm(it).length >= 3 }
+                      .distinctBy { norm(it) }
+                      .take(2)
+                  val key = nicks.joinToString("/") { norm(it) } + "|" + clans.joinToString("/") { norm(it) }
+                  if (memo.containsKey(key)) return memo[key]
+                  var res: Pair<String, String>? = null
+                  if (clans.isNotEmpty()) res = byClan(nicks, clans)
+                  if (res == null) {
+                      val list = try { load() } catch (e: Exception) { emptyList() }
+                      for (n in nicks) {
+                          val nn = norm(n)
+                          if (nn.length >= 3) {
+                              val hit = list.firstOrNull { norm(it.name) == nn }
+                              if (hit != null) {
+                                  res = hit.tag to hit.name
+                                  break
+                              }
+                          }
+                      }
+                  }
+                  memo[key] = res
+                  return res
+              }
+
+              /** Кириллические запросы по первым трём буквам (с учётом путаницы букв). */
+              private fun cyrQueries(s: String): List<String> {
+                  val letters = s.lowercase().filter { it in 'a'..'z' }.take(3)
+                  if (letters.length < 3) return emptyList()
+                  var combos = listOf("")
+                  for (ch in letters) {
+                      val opts = toCyr[ch] ?: return emptyList()
+                      combos = combos.flatMap { p -> opts.map { o -> p + o } }
+                  }
+                  return combos.take(12)
+              }
+
+              /** Ищет клан по названию; при неудаче укорачивает запрос и пробует кириллицу. */
+              private suspend fun searchClansFlexible(clan: String): List<ClanItem> {
+                  val ck = norm(clan)
+                  clanCache[ck]?.let { return it }
+                  var q = clan.trim()
+                  var found: List<ClanItem> = emptyList()
+                  var steps = 0
+                  while (q.length >= 3 && steps < 5) {
+                      val r = api.searchClans(q, 50).items
+                      if (r.isNotEmpty()) {
+                          found = r
+                          break
+                      }
+                      q = q.dropLast(1).trimEnd()
+                      steps++
+                  }
+                  val bestSim = found.maxOfOrNull { sim(clan, it.name) } ?: 0.0
+                  if (bestSim < 0.6) {
+                      val extra = ArrayList<ClanItem>()
+                      for (cq in cyrQueries(clan)) {
+                          extra.addAll(api.searchClans(cq, 50).items)
+                      }
+                      found = (found + extra).distinctBy { it.tag }
+                  }
+                  clanCache[ck] = found
+                  return found
+              }
+
+              private suspend fun membersOf(c: ClanItem): List<Member> {
+                  membersCache[c.tag]?.let { return it }
+                  val m = try { api.members(c.tag.replace("#", "%23")).items } catch (e: Exception) { emptyList() }
+                  membersCache[c.tag] = m
+                  return m
+              }
+
+              private suspend fun byClan(nicks: List<String>, clans: List<String>): Pair<String, String>? {
+                  val picks = LinkedHashMap<String, ClanItem>()
+                  for (clan in clans) {
+                      val found = searchClansFlexible(clan)
+                      if (found.isEmpty()) continue
+                      val scored = found.map { Pair(it, sim(clan, it.name)) }.sortedByDescending { it.second }
+                      val exact = scored.filter { it.second >= 0.999 }.map { it.first }
+                      val chosen = if (exact.isNotEmpty()) exact.take(40)
+                      else scored.filter { it.second >= 0.6 }.take(6).map { it.first }
+                      for (c in chosen) picks[c.tag] = c
+                  }
+                  if (picks.isEmpty()) return null
+                  var best: Pair<String, String>? = null
+                  var bestScore = 0.0
+                  for (c in picks.values.take(40)) {
+                      for (m in membersOf(c)) {
+                          val s = nicks.maxOf { sim(it, m.name) }
+                          if (s > bestScore) {
+                              bestScore = s
+                              best = m.tag to m.name
+                          }
+                      }
+                      if (bestScore >= 0.85) break
+                  }
+                  return if (bestScore >= (if (picks.size == 1) 0.4 else 0.55)) best else null
+              }
+          }
+          EOF_T
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new))
+          patch('CaptureService.kt', 'delay(1500)', 'delay(if (lastTag != null) 9000L else 1500L)')
+          patch('CaptureService.kt', 'cands.joinToString(" | ")', 'cands.filter { it.isNotEmpty() }.joinToString(" | ")')
+          print('patched ok')
+          PY
+      - name: Settings menu (size and transparency)
+        run: |
+          cat > app/src/main/java/com/example/crdeck/OverlayView.kt <<'EOF_O'
+          package com.example.crdeck
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.TextView
+
+          class OverlayView(private val ctx: Context) {
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val prefs = ctx.getSharedPreferences("s", Context.MODE_PRIVATE)
+              private val tv = TextView(ctx).apply {
+                  setTextColor(Color.WHITE)
+                  setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                  setLineSpacing(0f, 0.9f)
+                  setPadding(10, 4, 10, 4)
+              }
+              private var shown = false
+              private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> applyStyle() }
+
+              init {
+                  prefs.registerOnSharedPreferenceChangeListener(listener)
+              }
+
+              /** Размер и прозрачность берутся из настроек и обновляются сразу. */
+              private fun applyStyle() {
+                  val size = prefs.getInt("size_pct", 100).coerceIn(50, 200)
+                  val transp = prefs.getInt("transp_pct", 60).coerceIn(0, 100)
+                  tv.textSize = 10f * size / 100f
+                  val alpha = ((100 - transp) * 255 * 0.9f / 100f).toInt()
+                  tv.setBackgroundColor(Color.argb(alpha, 0, 0, 0))
+                  val screenW = ctx.resources.displayMetrics.widthPixels
+                  tv.maxWidth = minOf((screenW * 0.30f * size / 100f).toInt(), (screenW * 0.9f).toInt())
+              }
+
+              fun show(text: String) {
+                  applyStyle()
+                  tv.text = text
+                  if (!shown) {
+                      val lp = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      lp.gravity = Gravity.TOP or Gravity.START
+                      lp.x = 0
+                      lp.y = (ctx.resources.displayMetrics.heightPixels * 0.665f).toInt()
+                      wm.addView(tv, lp)
+                      shown = true
+                  }
+              }
+
+              fun hide() {
+                  prefs.unregisterOnSharedPreferenceChangeListener(listener)
+                  if (shown) {
+                      wm.removeView(tv)
+                      shown = false
+                  }
+              }
+          }
+          EOF_O
+          cat > app/src/main/java/com/example/crdeck/MainActivity.kt <<'EOF_M'
+          package com.example.crdeck
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.
