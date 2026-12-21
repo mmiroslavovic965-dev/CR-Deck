@@ -1,0 +1,185 @@
+name: Build APK v19
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate base project from build17
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('c1.sh', 'w').write(block('.github/workflows/build17.yml', 'Generate base project from build16'))
+          open('c2.sh', 'w').write(block('.github/workflows/build17.yml', 'Deck window with card icons'))
+          PY
+          bash c1.sh
+          bash c2.sh
+      - name: Whole-header OCR, colour-free nick reading, strict matching
+        run: |
+          cat > app/src/main/java/com/example/crdeck/NickOcr.kt <<'EOF_K'
+          package com.example.crdeck
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.TextRecognizer
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+          import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlinx.coroutines.async
+          import kotlinx.coroutines.awaitAll
+          import kotlinx.coroutines.coroutineScope
+          import kotlinx.coroutines.tasks.await
+
+          object NickOcr {
+              private class Ln(val text: String, val y: Float)
+
+              private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val japanese by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+              private val chinese by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+              private val korean by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
+
+              /** Строки с относительной высотой центра (0 = верх картинки, 1 = низ). */
+              private suspend fun lines(rec: TextRecognizer, img: Bitmap): List<Ln> {
+                  val text = rec.process(InputImage.fromBitmap(img, 0)).await()
+                  val h = img.height.toFloat()
+                  return text.textBlocks.flatMap { it.lines }
+                      .map { Ln(it.text.trim(), (it.boundingBox?.centerY() ?: 0) / h) }
+                      .filter { it.text.isNotEmpty() }
+              }
+
+              private fun scaled(src: Bitmap, s: Float): Bitmap =
+                  if (s == 1.0f) src
+                  else Bitmap.createScaledBitmap(src, maxOf(8, (src.width * s).toInt()), maxOf(8, (src.height * s).toInt()), true)
+
+              /**
+               * Цветной ник (розовый, жёлтый...) становится тёмным текстом на светлом фоне:
+               * берётся наименьший из каналов R, G, B. Область значка клана закрашивается белым.
+               */
+              private fun minChannel(src: Bitmap, badgeW: Int): Bitmap {
+                  val w = src.width
+                  val h = src.height
+                  val px = IntArray(w * h)
+                  src.getPixels(px, 0, w, 0, 0, w, h)
+                  for (i in px.indices) {
+                      val c = px[i]
+                      val m = minOf(Color.red(c), Color.green(c), Color.blue(c))
+                      px[i] = Color.rgb(m, m, m)
+                  }
+                  for (yy in 0 until h) {
+                      for (xx in 0 until minOf(badgeW, w)) px[yy * w + xx] = Color.WHITE
+                  }
+                  val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  out.setPixels(px, 0, w, 0, 0, w, h)
+                  return out
+              }
+
+              private fun isCjk(t: String): Boolean =
+                  t.any { ch -> ch.code in 0x3040..0x30FF || ch.code in 0x4E00..0x9FFF || ch.code in 0xAC00..0xD7AF || ch.code in 0x1100..0x11FF }
+
+              private fun add(map: MutableMap<String, Int>, t: String) {
+                  map[t] = (map[t] ?: 0) + 1
+              }
+
+              /** Возвращает [варианты ника через " / ", варианты клана через " / ", число лиги]. */
+              suspend fun candidates(frame: Bitmap): List<String> {
+                  val fw = frame.width
+                  val fh = frame.height
+                  val y = (fh * 0.015f).toInt()
+                  val w = (fw * 0.55f).toInt()
+                  val h = (fh * 0.067f).toInt()
+                  val badgeW = (fw * 0.088f).toInt()
+                  val raw = Bitmap.createBitmap(frame, 0, y, w, h).copy(Bitmap.Config.ARGB_8888, true)!!
+                  val gray = minChannel(raw, badgeW)
+                  val cv = Canvas(raw)
+                  val black = Paint()
+                  black.color = Color.BLACK
+                  cv.drawRect(0f, 0f, badgeW.toFloat(), h.toFloat(), black)
+
+                  val variants = listOf(raw, gray)
+                  val scales = listOf(1.0f, 0.8f, 0.6f)
+                  val results = coroutineScope {
+                      variants.flatMap { v -> scales.map { sc -> async { lines(latin, scaled(v, sc)) } } }.awaitAll()
+                  }
+                  val nick = LinkedHashMap<String, Int>()
+                  val clan = LinkedHashMap<String, Int>()
+                  for (ls in results) {
+                      for (l in ls) {
+                          if (l.text.count { it.isLetterOrDigit() } < 2) continue
+                          if (l.y < 0.7f) add(nick, l.text) else add(clan, l.text)
+                      }
+                  }
+                  if (nick.isEmpty() || clan.isEmpty()) {
+                      for (rec in listOf(japanese, korean, chinese)) {
+                          var found = false
+                          for (l in lines(rec, raw)) {
+                              if (!isCjk(l.text)) continue
+                              found = true
+                              if (l.y < 0.7f) add(nick, l.text) else add(clan, l.text)
+                          }
+                          if (found) break
+                      }
+                  }
+
+                  val leagueBand = Bitmap.createBitmap(frame, (fw * 0.09f).toInt(), (fh * 0.083f).toInt(), (fw * 0.22f).toInt(), (fh * 0.017f).toInt())
+                  var league = ""
+                  for (l in lines(latin, leagueBand)) {
+                      val d = l.text.filter { it.isDigit() }
+                      if (d.isNotEmpty() && d.length <= 2) {
+                          league = d
+                          break
+                      }
+                  }
+
+                  fun top(m: Map<String, Int>): String =
+                      m.entries.sortedByDescending { it.value }.take(6).joinToString(" / ") { it.key }
+                  return listOf(top(nick), top(clan), league)
+              }
+          }
+          EOF_K
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          patch('TagResolver.kt', 'private val memo = HashMap<String, Pair<String, String>?>()',
+                'private val memo = HashMap<String, Pair<String, String>?>()\n    var debug: String = ""')
+          patch('TagResolver.kt', 'if (nameSim < 0.5) continue', 'if (nameSim < 0.72) continue')
+          patch('TagResolver.kt', 'if (total > bestTotal) {', 'if (nameSim >= 0.72 && total > bestTotal) {')
+          patch('TagResolver.kt', 'return if (bestTotal >= 0.62) best else null', 'return if (bestTotal >= 0.7) best else null')
+          patch('TagResolver.kt', 'return if (bestScore >= (if (picks.size == 1) 0.4 else 0.55)) best else null',
+                'debug = "лучший: " + (best?.second ?: "-") + " " + (bestScore * 100).toInt() + "%"\n'
+                '        return if (bestScore >= 0.72) best else null')
+          patch('CaptureService.kt', '+ "\\nВ топе не найден")', '+ "\\nНе найден " + resolver.debug)')
+          patch('CaptureService.kt', 'delay(if (lastTag != null) 9000L else 1500L)', 'delay(if (lastTag != null) 8000L else 600L)')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
