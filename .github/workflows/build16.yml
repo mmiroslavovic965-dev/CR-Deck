@@ -1,0 +1,401 @@
+name: Build APK v16
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate base project from build15
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('a1.sh', 'w').write(block('.github/workflows/build15.yml', 'Generate base project from build13'))
+          open('a2.sh', 'w').write(block('.github/workflows/build15.yml', 'Band-based OCR and tolerant matching'))
+          open('a3.sh', 'w').write(block('.github/workflows/build15.yml', 'Settings menu (size and transparency)'))
+          PY
+          bash a1.sh
+          bash a2.sh
+          bash a3.sh
+      - name: RoyaleAPI name search
+        run: |
+          D=app/src/main/java/com/example/crdeck
+          cat > $D/RoyaleSearch.kt <<'EOF_R'
+          package com.example.crdeck
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.net.Uri
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.suspendCancellableCoroutine
+          import kotlinx.coroutines.withContext
+          import kotlin.coroutines.resume
+
+          class SearchHit(val tag: String, val name: String, val hasClan: Boolean, val clanName: String?)
+
+          /** Поиск игроков по нику в базе RoyaleAPI через скрытый WebView (он проходит проверку Cloudflare). */
+          object RoyaleSearch {
+              private const val TAGCHARS = "0289PYLQGRJCUV"
+              private val tagRe = Regex("^#[" + TAGCHARS + "]{3,12}$")
+              private val clanRe = Regex("^(.*?)\\s*(#[" + TAGCHARS + "]{3,12})$")
+              private val anyTag = Regex("#[" + TAGCHARS + "]{3,12}")
+              private val cache = HashMap<String, List<SearchHit>>()
+
+              /** true, если последняя попытка упёрлась в проверку Cloudflare (результат не кэшировать). */
+              @Volatile
+              var lastBlocked = false
+
+              private fun blocked(t: String): Boolean {
+                  val l = t.lowercase()
+                  return t.length < 80 || l.contains("cloudflare") || l.contains("just a moment") || l.contains("проверк")
+              }
+
+              private suspend fun evalText(wv: WebView): String? = suspendCancellableCoroutine<String?> { cont ->
+                  wv.evaluateJavascript("(function(){return document.body ? document.body.innerText : '';})()") { r ->
+                      val v: String? = try {
+                          org.json.JSONTokener(r).nextValue() as? String
+                      } catch (e: Exception) {
+                          null
+                      }
+                      if (cont.isActive) cont.resume(v)
+                  }
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private suspend fun loadText(ctx: Context, url: String): String? = withContext(Dispatchers.Main) {
+                  val wv = WebView(ctx.applicationContext)
+                  wv.settings.javaScriptEnabled = true
+                  wv.settings.domStorageEnabled = true
+                  wv.webViewClient = WebViewClient()
+                  wv.loadUrl(url)
+                  var result: String? = null
+                  var waited = 0
+                  while (waited < 14000) {
+                      delay(800)
+                      waited += 800
+                      val t = evalText(wv)
+                      if (t != null && !blocked(t) && (parse(t).isNotEmpty() || t.contains("match", true) || waited >= 6000)) {
+                          result = t
+                          break
+                      }
+                  }
+                  wv.stopLoading()
+                  wv.destroy()
+                  result
+              }
+
+              /** Строки страницы: ранг, ник, [Banned/Pro], #тег, [название клана #тег клана]. */
+              private fun parse(text: String): List<SearchHit> {
+                  val lines = text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                  val out = ArrayList<SearchHit>()
+                  for (i in lines.indices) {
+                      if (!tagRe.matches(lines[i])) continue
+                      var j = i - 1
+                      while (j >= 0 && (lines[j] == "Banned" || lines[j] == "Pro")) j--
+                      if (j < 0) continue
+                      val name = lines[j]
+                      var hasClan = false
+                      var clanName: String? = null
+                      if (i + 1 < lines.size && !tagRe.matches(lines[i + 1]) && clanRe.matches(lines[i + 1])) {
+                          hasClan = true
+                          val cn = lines[i + 1].replace(anyTag, "").trim()
+                          clanName = if (cn.isEmpty() || cn.equals("Clan", true)) null else cn
+                      }
+                      out.add(SearchHit(lines[i], name, hasClan, clanName))
+                  }
+                  return out
+              }
+
+              suspend fun search(ctx: Context, name: String): List<SearchHit> {
+                  val q = name.trim()
+                  val key = q.lowercase()
+                  cache[key]?.let {
+                      lastBlocked = false
+                      return it
+                  }
+                  val text = loadText(ctx, "https://royaleapi.com/player/" + Uri.encode(q))
+                  if (text == null) {
+                      lastBlocked = true
+                      return emptyList()
+                  }
+                  lastBlocked = false
+                  val hits = parse(text)
+                  cache[key] = hits
+                  return hits
+              }
+          }
+          EOF_R
+          cat > $D/VerifyActivity.kt <<'EOF_V'
+          package com.example.crdeck
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          /** Здесь один раз проходится проверка Cloudflare; куки потом использует поиск. */
+          class VerifyActivity : Activity() {
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val wv = WebView(this)
+                  wv.settings.javaScriptEnabled = true
+                  wv.settings.domStorageEnabled = true
+                  wv.webViewClient = WebViewClient()
+                  wv.loadUrl("https://royaleapi.com/player/test")
+                  val done = Button(this)
+                  done.text = "Готово"
+                  done.setOnClickListener {
+                      CookieManager.getInstance().flush()
+                      finish()
+                  }
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.addView(done)
+                  root.addView(wv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  setContentView(root)
+              }
+          }
+          EOF_V
+          cat > $D/MainActivity.kt <<'EOF_M'
+          package com.example.crdeck
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.webkit.CookieManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var keyField: EditText
+              private lateinit var status: TextView
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
+                  val prefs = getSharedPreferences("s", MODE_PRIVATE)
+
+                  keyField = EditText(this)
+                  keyField.hint = "API ключ developer.clashroyale.com"
+                  keyField.inputType = InputType.TYPE_CLASS_TEXT
+                  keyField.setText(prefs.getString("key", ""))
+
+                  val start = Button(this)
+                  start.text = "Запустить"
+                  start.setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
+                      } else {
+                          prefs.edit().putString("key", keyField.text.toString().trim()).apply()
+                          val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          startActivityForResult(mpm.createScreenCaptureIntent(), 1)
+                      }
+                  }
+
+                  val stop = Button(this)
+                  stop.text = "Остановить"
+                  stop.setOnClickListener { stopService(Intent(this, CaptureService::class.java)) }
+
+                  status = TextView(this)
+                  status.setPadding(0, 40, 0, 0)
+                  val verify = Button(this)
+                  verify.text = "Проверка RoyaleAPI"
+                  verify.setOnClickListener { startActivity(Intent(this, VerifyActivity::class.java)) }
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(48, 96, 48, 48)
+                  root.addView(keyField)
+                  root.addView(start)
+                  root.addView(stop)
+                  root.addView(status)
+                  root.addView(verify)
+                  root.addView(slider(prefs, "Размер окна", "size_pct", 50, 200, 100))
+                  root.addView(slider(prefs, "Прозрачность окна", "transp_pct", 0, 100, 60))
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val ck = CookieManager.getInstance().getCookie("https://royaleapi.com") ?: ""
+                  status.text = if (ck.contains("cf_clearance")) "Проверка RoyaleAPI: пройдена ✓" else "Проверка RoyaleAPI: не пройдена"
+              }
+
+              private fun slider(prefs: android.content.SharedPreferences, title: String, prefKey: String, min: Int, max: Int, def: Int): LinearLayout {
+                  val label = TextView(this)
+                  val bar = SeekBar(this)
+                  bar.max = max - min
+                  val cur = prefs.getInt(prefKey, def).coerceIn(min, max)
+                  bar.progress = cur - min
+                  label.text = title + ": " + cur + "%"
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          val v = p + min
+                          label.text = title + ": " + v + "%"
+                          if (fromUser) prefs.edit().putInt(prefKey, v).apply()
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(0, 40, 0, 0)
+                  box.addView(label)
+                  box.addView(bar)
+                  return box
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  if (req == 1 && res == RESULT_OK && data != null) {
+                      startForegroundService(
+                          Intent(this, CaptureService::class.java)
+                              .putExtra("code", res)
+                              .putExtra("data", data)
+                              .putExtra("key", keyField.text.toString().trim())
+                      )
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF_M
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + path + ': ' + old[:60])
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          patch('app/src/main/AndroidManifest.xml', '<service android:name=".CaptureService"',
+                '<activity android:name=".VerifyActivity" android:exported="false"/>\n        <service android:name=".CaptureService"')
+          patch(D + 'Api.kt', 'data class ClanItem(',
+                'data class PolResult(val leagueNumber: Int? = null, val trophies: Int? = null)\n'
+                'data class ClanRef(val tag: String? = null, val name: String? = null)\n'
+                'data class PlayerProfile(val tag: String? = null, val name: String? = null, val expLevel: Int? = null, '
+                'val trophies: Int? = null, val clan: ClanRef? = null, val currentPathOfLegendSeasonResult: PolResult? = null)\n'
+                'data class ClanItem(')
+          patch(D + 'Api.kt', '@GET("cards")',
+                '@GET("players/{tag}")\n    suspend fun player(@Path("tag", encoded = true) tag: String): PlayerProfile\n\n    @GET("cards")')
+          patch(D + 'NickOcr.kt', 'return listOf(nick.joinToString(" / "), clan.joinToString(" / "))',
+                'val leagueBand = Bitmap.createBitmap(frame, x, (fh * 0.083f).toInt(), (fw * 0.22f).toInt(), (fh * 0.017f).toInt())\n'
+                '        var league = ""\n'
+                '        for (t in readLines(latin, pad(leagueBand, 14))) {\n'
+                '            val d = t.filter { it.isDigit() }\n'
+                '            if (d.isNotEmpty() && d.length <= 2) {\n'
+                '                league = d\n'
+                '                break\n'
+                '            }\n'
+                '        }\n'
+                '        return listOf(nick.joinToString(" / "), clan.joinToString(" / "), league)')
+          patch(D + 'CaptureService.kt', 'resolver.find(cands.getOrNull(0), cands.getOrNull(1))',
+                'resolver.find(cands.getOrNull(0), cands.getOrNull(1), cands.getOrNull(2))')
+          patch(D + 'TagResolver.kt', 'class TagResolver(ctx: Context, private val api: CrApi) {',
+                'class TagResolver(private val ctx: Context, private val api: CrApi) {')
+          patch(D + 'TagResolver.kt', 'suspend fun find(rawNick: String?, rawClan: String?): Pair<String, String>? {',
+                'suspend fun find(rawNick: String?, rawClan: String?, rawLeague: String? = null): Pair<String, String>? {')
+          patch(D + 'TagResolver.kt', 'if (clans.isNotEmpty()) res = byClan(nicks, clans)',
+                'if (clans.isNotEmpty()) res = byClan(nicks, clans)\n'
+                '        if (res == null) res = bySearch(nicks, clans, rawLeague?.filter { it.isDigit() }?.toIntOrNull())')
+          patch(D + 'TagResolver.kt', 'memo[key] = res',
+                'if (!RoyaleSearch.lastBlocked || res != null) memo[key] = res')
+          patch(D + 'TagResolver.kt', '/** Кириллические запросы по первым трём буквам (с учётом путаницы букв). */',
+                '''/** Совпадение клана: без клана на экране подходят только игроки без клана. */
+              private fun clanScore(clans: List<String>, hasClan: Boolean, clanName: String?): Double {
+                  if (clans.isEmpty()) return if (hasClan) 0.0 else 1.0
+                  if (!hasClan) return 0.0
+                  if (clanName == null || clanName.isEmpty()) return 0.4
+                  return clans.maxOf { sim(it, clanName) }
+              }
+
+              /** Поиск по базе RoyaleAPI (в том числе игроков без клана) с проверкой через официальный API. */
+              private suspend fun bySearch(nicks: List<String>, clans: List<String>, league: Int?): Pair<String, String>? {
+                  class Cand(val tag: String, val name: String, val score: Double)
+                  val cands = ArrayList<Cand>()
+                  for (nick in nicks.take(2)) {
+                      for (h in RoyaleSearch.search(ctx, nick)) {
+                          val nameSim = nicks.maxOf { sim(it, h.name) }
+                          if (nameSim < 0.5) continue
+                          cands.add(Cand(h.tag, h.name, 0.65 * nameSim + 0.35 * clanScore(clans, h.hasClan, h.clanName)))
+                      }
+                  }
+                  if (cands.isEmpty()) return null
+                  val top = cands.distinctBy { it.tag }.sortedByDescending { it.score }.take(5)
+                  var best: Pair<String, String>? = null
+                  var bestTotal = 0.0
+                  for (c in top) {
+                      var name = c.name
+                      var hasClan = true
+                      var clanName: String? = null
+                      var lg = 0
+                      var known = false
+                      try {
+                          val p = api.player(c.tag.replace("#", "%23"))
+                          name = p.name ?: name
+                          hasClan = p.clan != null
+                          clanName = p.clan?.name
+                          val l = p.currentPathOfLegendSeasonResult?.leagueNumber
+                          if (l != null) {
+                              lg = l
+                              known = true
+                          }
+                      } catch (e: Exception) {
+                          hasClan = clans.isNotEmpty()
+                      }
+                      val nameSim = nicks.maxOf { sim(it, name) }
+                      var leagueScore = 0.5
+                      if (league != null && known) {
+                          val d = Math.abs(lg - league)
+                          leagueScore = if (d == 0) 1.0 else if (d == 1) 0.5 else 0.0
+                      }
+                      val total = 0.6 * nameSim + 0.3 * clanScore(clans, hasClan, clanName) + 0.1 * leagueScore
+                      if (total > bestTotal) {
+                          bestTotal = total
+                          best = c.tag to name
+                      }
+                  }
+                  return if (bestTotal >= 0.62) best else null
+              }
+
+              /** Кириллические запросы по первым трём буквам (с учётом путаницы букв). */''')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
