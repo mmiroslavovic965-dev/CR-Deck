@@ -1,0 +1,343 @@
+name: Build APK v17
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate base project from build16
+        run: |
+          python3 - <<'PY'
+          def block(path, name):
+              L = open(path).read().split('\n')
+              i = next(k for k, l in enumerate(L) if ('- name: ' + name) in l) + 2
+              out = []
+              while i < len(L) and not L[i].startswith('      - '):
+                  out.append(L[i][10:])
+                  i += 1
+              return '\n'.join(out) + '\n'
+          open('b1.sh', 'w').write(block('.github/workflows/build16.yml', 'Generate base project from build15'))
+          open('b2.sh', 'w').write(block('.github/workflows/build16.yml', 'RoyaleAPI name search'))
+          PY
+          bash b1.sh
+          bash b2.sh
+      - name: Deck window with card icons
+        run: |
+          cat > app/src/main/java/com/example/crdeck/OverlayView.kt <<'EOF_O'
+          package com.example.crdeck
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+
+          /** Окно поверх игры: колода соперника картинками; двигается пальцем. */
+          class OverlayView(private val ctx: Context) {
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val prefs = ctx.getSharedPreferences("s", Context.MODE_PRIVATE)
+              private val dm = ctx.resources.displayMetrics
+              private val http = OkHttpClient()
+              private val bitmaps = HashMap<String, Bitmap>()
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+              private val root = LinearLayout(ctx)
+              private val headerRow = LinearLayout(ctx)
+              private val nameView = TextView(ctx)
+              private val avgView = TextView(ctx)
+              private val grid = LinearLayout(ctx)
+              private val statusView = TextView(ctx)
+              private val lp = WindowManager.LayoutParams(
+                  WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                  PixelFormat.TRANSLUCENT
+              )
+
+              private var shown = false
+              private var deckMode = false
+              private var deckName = ""
+              private var deckCards: List<CardDto> = emptyList()
+              private var statusText = ""
+              private var downX = 0f
+              private var downY = 0f
+              private var baseX = 0
+              private var baseY = 0
+              private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> render() }
+
+              init {
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  root.orientation = LinearLayout.VERTICAL
+                  headerRow.orientation = LinearLayout.HORIZONTAL
+                  grid.orientation = LinearLayout.VERTICAL
+                  nameView.setTextColor(Color.WHITE)
+                  nameView.maxLines = 1
+                  nameView.ellipsize = TextUtils.TruncateAt.END
+                  avgView.setTextColor(Color.WHITE)
+                  statusView.setTextColor(Color.WHITE)
+                  statusView.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                  headerRow.addView(nameView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  headerRow.addView(avgView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  root.addView(headerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  root.addView(grid)
+                  root.addView(statusView)
+                  root.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX
+                              downY = e.rawY
+                              baseX = lp.x
+                              baseY = lp.y
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = baseX + (e.rawX - downX).toInt()
+                              lp.y = baseY + (e.rawY - downY).toInt()
+                              if (shown) wm.updateViewLayout(root, lp)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              prefs.edit().putInt("ov_x", lp.x).putInt("ov_y", lp.y).apply()
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  prefs.registerOnSharedPreferenceChangeListener(listener)
+              }
+
+              private fun download(url: String): Bitmap? {
+                  return try {
+                      val req = Request.Builder().url(url).build()
+                      http.newCall(req).execute().use { r ->
+                          if (r.isSuccessful) BitmapFactory.decodeStream(r.body?.byteStream()) else null
+                      }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              private fun load(url: String, iv: ImageView) {
+                  iv.tag = url
+                  val cached = bitmaps[url]
+                  if (cached != null) {
+                      iv.setImageBitmap(cached)
+                      return
+                  }
+                  scope.launch {
+                      val bmp = withContext(Dispatchers.IO) { download(url) }
+                      if (bmp != null) {
+                          bitmaps[url] = bmp
+                          if (iv.tag == url) iv.setImageBitmap(bmp)
+                      }
+                  }
+              }
+
+              /** Одна карта: обычная, эволюция (фиолетовый ромб) или герой (золотой ромб). */
+              private fun cardView(c: CardDto, s: Int, m: Int, textSp: Float): FrameLayout {
+                  val lvl = c.evolutionLevel ?: 0
+                  val icons = c.iconUrls
+                  val hero = icons?.heroMedium
+                  val evo = icons?.evolutionMedium
+                  var url = icons?.medium
+                  var badge = 0
+                  if (lvl > 0) {
+                      if (lvl >= 2 && hero != null) {
+                          url = hero
+                          badge = 2
+                      } else if (evo != null) {
+                          url = evo
+                          badge = 1
+                      } else if (hero != null) {
+                          url = hero
+                          badge = 2
+                      }
+                  }
+                  val fl = FrameLayout(ctx)
+                  val lpf = LinearLayout.LayoutParams(s, s)
+                  lpf.setMargins(m, m, m, m)
+                  fl.layoutParams = lpf
+                  if (url != null) {
+                      val iv = ImageView(ctx)
+                      iv.scaleType = ImageView.ScaleType.FIT_CENTER
+                      fl.addView(iv, FrameLayout.LayoutParams(s, s))
+                      load(url, iv)
+                  } else {
+                      val t = TextView(ctx)
+                      t.text = RuNames.ru(c.name)
+                      t.setTextColor(Color.WHITE)
+                      t.textSize = textSp * 0.7f
+                      fl.addView(t, FrameLayout.LayoutParams(s, s))
+                  }
+                  if (badge > 0) {
+                      val d = TextView(ctx)
+                      d.text = "◆"
+                      d.setTextColor(if (badge == 2) 0xFFFFC107.toInt() else 0xFFB44CFF.toInt())
+                      d.textSize = textSp * 0.9f
+                      d.setShadowLayer(4f, 0f, 0f, Color.BLACK)
+                      fl.addView(d, FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+                  }
+                  return fl
+              }
+
+              private fun buildGrid(size: Int, textSp: Float) {
+                  grid.removeAllViews()
+                  val s = (dm.widthPixels * 0.085f * size / 100f).toInt()
+                  val m = (2 * dm.density).toInt()
+                  val sorted = deckCards.sortedBy { if ((it.evolutionLevel ?: 0) > 0) 0 else 1 }
+                  var row: LinearLayout? = null
+                  for ((i, c) in sorted.withIndex()) {
+                      if (i % 4 == 0) {
+                          val r = LinearLayout(ctx)
+                          r.orientation = LinearLayout.HORIZONTAL
+                          grid.addView(r)
+                          row = r
+                      }
+                      row?.addView(cardView(c, s, m, textSp))
+                  }
+              }
+
+              /** Размер и прозрачность из настроек; применяется сразу. */
+              private fun render() {
+                  val size = prefs.getInt("size_pct", 100).coerceIn(50, 200)
+                  val transp = prefs.getInt("transp_pct", 60).coerceIn(0, 100)
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.argb(((100 - transp) * 255 * 0.9f / 100f).toInt(), 0, 0, 0))
+                  bg.cornerRadius = 18f * size / 100f
+                  root.background = bg
+                  val pad = (6 * size / 100f * dm.density).toInt()
+                  root.setPadding(pad, pad, pad, pad)
+                  val textSp = 11f * size / 100f
+                  nameView.textSize = textSp
+                  avgView.textSize = textSp
+                  statusView.textSize = 10f * size / 100f
+                  if (deckMode) {
+                      headerRow.visibility = View.VISIBLE
+                      grid.visibility = View.VISIBLE
+                      statusView.visibility = View.GONE
+                      nameView.text = "✓ " + deckName
+                      val costs = deckCards.mapNotNull { it.elixirCost }
+                      avgView.text = if (costs.isNotEmpty()) "  \uD83D\uDCA7 " + String.format("%.1f", costs.average()) else ""
+                      buildGrid(size, textSp)
+                  } else {
+                      headerRow.visibility = View.GONE
+                      grid.visibility = View.GONE
+                      statusView.visibility = View.VISIBLE
+                      statusView.text = statusText
+                      statusView.maxWidth = (dm.widthPixels * 0.30f * size / 100f).toInt()
+                  }
+                  if (shown) wm.updateViewLayout(root, lp)
+              }
+
+              private fun attach() {
+                  if (!shown) {
+                      lp.x = prefs.getInt("ov_x", 0)
+                      lp.y = prefs.getInt("ov_y", (dm.heightPixels * 0.665f).toInt())
+                      wm.addView(root, lp)
+                      shown = true
+                  }
+              }
+
+              fun show(text: String) {
+                  statusText = text
+                  deckMode = false
+                  attach()
+                  render()
+              }
+
+              fun showDeck(name: String, cards: List<CardDto>) {
+                  deckName = name
+                  deckCards = cards
+                  deckMode = true
+                  attach()
+                  render()
+              }
+
+              fun hide() {
+                  prefs.unregisterOnSharedPreferenceChangeListener(listener)
+                  scope.cancel()
+                  if (shown) {
+                      wm.removeView(root)
+                      shown = false
+                  }
+              }
+          }
+          EOF_O
+          python3 - <<'PY'
+          D = 'app/src/main/java/com/example/crdeck/'
+          def patch(fname, old, new):
+              s = open(D + fname, encoding='utf-8').read()
+              if old not in s:
+                  raise SystemExit('PATCH FAILED in ' + fname + ': ' + old[:60])
+              open(D + fname, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          patch('Api.kt', 'data class CardDto(val name: String, val level: Int? = null, val maxLevel: Int? = null, val elixirCost: Int? = null)',
+                'data class IconUrls(val medium: String? = null, val evolutionMedium: String? = null, val heroMedium: String? = null)\n'
+                'data class CardDto(val name: String, val level: Int? = null, val maxLevel: Int? = null, val elixirCost: Int? = null, '
+                'val evolutionLevel: Int? = null, val iconUrls: IconUrls? = null)')
+          patch('Api.kt', 'data class CardInfo(val name: String, val elixirCost: Int? = null)',
+                'data class CardInfo(val name: String, val elixirCost: Int? = null, val iconUrls: IconUrls? = null)')
+          patch('DeckRepository.kt', 'suspend fun format(deck: List<CardDto>): String {',
+                '''private var infoMap: Map<String, CardInfo>? = null
+
+              private suspend fun info(): Map<String, CardInfo> {
+                  infoMap?.let { return it }
+                  val m = try { api.cards().items.associateBy { it.name } } catch (e: Exception) { emptyMap() }
+                  if (m.isNotEmpty()) infoMap = m
+                  return m
+              }
+
+              /** Дополняет карты стоимостью и ссылками на картинки из общего списка карт. */
+              suspend fun enrich(deck: List<CardDto>): List<CardDto> {
+                  if (deck.all { it.iconUrls?.medium != null && it.elixirCost != null }) return deck
+                  val m = info()
+                  return deck.map { c ->
+                      val i = m[c.name]
+                      c.copy(elixirCost = c.elixirCost ?: i?.elixirCost, iconUrls = c.iconUrls ?: i?.iconUrls)
+                  }
+              }
+
+              suspend fun format(deck: List<CardDto>): String {''')
+          patch('CaptureService.kt', 'val txt = decks.format(deck)', 'val full = decks.enrich(deck)')
+          patch('CaptureService.kt', 'withContext(Dispatchers.Main) { overlay.show(txt) }',
+                'withContext(Dispatchers.Main) { overlay.showDeck(found.second, full) }')
+          print('patched ok')
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crdeck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
